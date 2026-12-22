@@ -1,0 +1,229 @@
+name: Build APK
+on:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free up disk space on the runner
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /opt/microsoft /usr/local/share/powershell /usr/local/julia* /opt/az
+          sudo docker image prune --all --force || true
+          df -h /
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Arrange the files into a Flutter project
+        run: |
+          mkdir -p app
+          cp pubspec.yaml app/pubspec.yaml
+      - name: Create the Android project files
+        working-directory: app
+        run: flutter create --platforms=android --org com.screamer --project-name screamer .
+      - name: Add our app code, permissions and signing key
+        run: |
+          cp main.dart app/lib/main.dart
+          mkdir -p ~/.android
+          cp debug.keystore ~/.android/debug.keystore
+          python3 - <<'PY'
+          import re
+          p='app/android/app/src/main/AndroidManifest.xml'
+          s=open(p).read()
+          perms='''<uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.CAMERA"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              '''
+          s=s.replace('<application',perms+'<application',1)
+          open(p,'w').write(s)
+          for f in ['app/android/app/build.gradle','app/android/app/build.gradle.kts']:
+              try: t=open(f).read()
+              except FileNotFoundError: continue
+              t=re.sub(r'minSdk(Version)?\s*=?\s*(flutter\.minSdkVersion|\d+)', 'minSdk = 24' if f.endswith('.kts') else 'minSdkVersion 24', t)
+              open(f,'w').write(t)
+          PY
+      - name: Add the keep-alive service (keeps the stream running when you use other apps)
+        run: |
+          MAIN=$(find app/android/app/src/main -name MainActivity.kt | head -1)
+          [ -n "$MAIN" ] || { echo "MainActivity.kt not found"; exit 1; }
+          DIR=$(dirname "$MAIN")
+          PKG=$(grep -m1 '^package ' "$MAIN" | sed 's/^package //' | tr -d '[:space:]')
+          echo "App package: $PKG"
+          cat > "$DIR/StreamService.kt" <<KT
+          package $PKG
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.IBinder
+
+          class StreamService : Service() {
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      nm.createNotificationChannel(
+                          NotificationChannel("screamer_live", "Live stream", NotificationManager.IMPORTANCE_LOW)
+                      )
+                  }
+                  val open = packageManager.getLaunchIntentForPackage(packageName) ?: Intent()
+                  val pending = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                  val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      Notification.Builder(this, "screamer_live")
+                  } else {
+                      Notification.Builder(this)
+                  }
+                  val icon = if (applicationInfo.icon != 0) applicationInfo.icon else android.R.drawable.ic_dialog_info
+                  val startedAt = intent?.getLongExtra("startedAt", 0L) ?: 0L
+                  val alertText = intent?.getStringExtra("text")
+                  builder
+                      .setContentTitle(if (alertText != null) "LIVE - check Screamer" else "LIVE on Screamer")
+                      .setContentText(alertText ?: "Tap to return to the app")
+                      .setSmallIcon(icon)
+                      .setContentIntent(pending)
+                      .setOngoing(true)
+                      .setColor(0xFFFF4B4B.toInt())
+                  if (startedAt > 0L) {
+                      builder.setWhen(startedAt).setShowWhen(true).setUsesChronometer(true)
+                  }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      builder.setColorized(true)
+                  }
+                  val note = builder.build()
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      startForeground(4711, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  } else {
+                      startForeground(4711, note)
+                  }
+                  return START_NOT_STICKY
+              }
+          }
+          KT
+          cat > "$MAIN" <<KT
+          package $PKG
+
+          import android.content.Intent
+          import android.os.Build
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "screamer/keepalive").setMethodCallHandler { call, result ->
+                      try {
+                          when (call.method) {
+                              "start" -> {
+                                  val intent = Intent(this, StreamService::class.java)
+                                  val startedAtArg = call.argument<Number>("startedAt")
+                                  if (startedAtArg != null) intent.putExtra("startedAt", startedAtArg.toLong())
+                                  val textArg = call.argument<String>("text")
+                                  if (textArg != null) intent.putExtra("text", textArg)
+                                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                      startForegroundService(intent)
+                                  } else {
+                                      startService(intent)
+                                  }
+                                  result.success(true)
+                              }
+                              "stop" -> {
+                                  stopService(Intent(this, StreamService::class.java))
+                                  result.success(true)
+                              }
+                              else -> result.notImplemented()
+                          }
+                      } catch (e: Exception) {
+                          result.error("keepalive_failed", e.toString(), null)
+                      }
+                  }
+              }
+          }
+          KT
+          PKG="$PKG" python3 - <<'PY'
+          import os
+          p='app/android/app/src/main/AndroidManifest.xml'
+          s=open(p).read()
+          svc='<service android:name="%s.StreamService" android:exported="false" android:foregroundServiceType="camera|microphone"/>' % os.environ['PKG']
+          assert '</application>' in s
+          s=s.replace('</application>', svc+'\n    </application>', 1)
+          open(p,'w').write(s)
+          PY
+      - name: Get packages
+        working-directory: app
+        run: flutter pub get
+      - name: Patch old plugin Android settings
+        run: |
+          python3 - <<'PY'
+          import glob, os, re
+          cache = os.environ.get('PUB_CACHE') or os.path.expanduser('~/.pub-cache')
+          if os.environ.get('PATCH_ROOT'): cache = os.environ['PATCH_ROOT']
+          changed = 0
+          for f in glob.glob(cache + '/hosted/*/*/android/build.gradle') + glob.glob(cache + '/hosted/*/*/android/build.gradle.kts'):
+              s = open(f).read(); o = s
+              def fix(m):
+                  return m.group(1) + ('34' if int(m.group(3)) < 34 else m.group(3))
+              s = re.sub(r'(compileSdk(?:Version)?\s*=?\s*)(["\']?)(\d+)', lambda m: m.group(1) + m.group(2) + ('34' if int(m.group(3)) < 34 else m.group(3)), s)
+              if 'namespace' not in s:
+                  man = os.path.join(os.path.dirname(f), 'src/main/AndroidManifest.xml')
+                  pkg = None
+                  if os.path.exists(man):
+                      m = re.search(r'package="([^"]+)"', open(man).read())
+                      pkg = m.group(1) if m else None
+                  if pkg:
+                      s = re.sub(r'android\s*\{', 'android {\n    namespace "' + pkg + '"', s, count=1)
+              if s != o:
+                  open(f, 'w').write(s); changed += 1; print('patched', f.split('/hosted/')[-1])
+          print('patched', changed, 'file(s)')
+          PY
+      - name: Turn off the Android lint check
+        run: |
+          python3 - <<'PY'
+          import re
+          for f in ['app/android/app/build.gradle.kts','app/android/app/build.gradle']:
+              try: t=open(f).read()
+              except FileNotFoundError: continue
+              block = '\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }\n' if f.endswith('.kts') else '\n    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }\n'
+              t = re.sub(r'android\s*\{', lambda m: m.group(0) + block, t, count=1)
+              open(f,'w').write(t)
+              print('lint off in', f)
+          PY
+      - name: Put the Screamer logo in as the app icon
+        run: |
+          if [ -f icon.png ]; then
+            python3 -m pip install --quiet pillow
+            python3 - <<'PY'
+          from PIL import Image
+          im=Image.open('icon.png').convert('RGB')
+          for d,n in [('mdpi',48),('hdpi',72),('xhdpi',96),('xxhdpi',144),('xxxhdpi',192)]:
+              out='app/android/app/src/main/res/mipmap-%s/ic_launcher.png'%d
+              im.resize((n,n),Image.LANCZOS).save(out)
+              print('icon',out)
+          PY
+          else
+            echo "No icon.png found, keeping the default icon"
+          fi
+      - name: Build the APK
+        working-directory: app
+        run: flutter build apk --debug --dart-define=GOOGLE_WEB_CLIENT_ID=${{ secrets.GOOGLE_WEB_CLIENT_ID }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screamer-apk
+          path: app/build/app/outputs/flutter-apk/app-debug.apk
